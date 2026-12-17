@@ -39,9 +39,10 @@ mkdir -p "$DIR"
 
 cat << 'PYEOF' > "$DIR/proxy.py"
 #!/usr/bin/env python3
-"""Minimal zero-dependency SOCKS5 proxy server (RFC 1928 + RFC 1929)."""
+"""Minimal zero-dependency SOCKS5 proxy server (RFC 1928 + RFC 1929) with live connection logs."""
 
 import asyncio
+import datetime
 import hmac
 import os
 import signal
@@ -60,12 +61,27 @@ ATYP_IPV6 = 0x04
 BUFFER_SIZE = 65536
 
 
-async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+def log(msg: str) -> None:
+    ts = datetime.datetime.now().strftime("%H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
+async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int:
+    total = 0
     try:
         while True:
             data = await reader.read(BUFFER_SIZE)
             if not data:
                 break
+            total += len(data)
             writer.write(data)
             await writer.drain()
     except (ConnectionError, asyncio.CancelledError, OSError):
@@ -76,6 +92,7 @@ async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> No
                 writer.write_eof()
         except (ConnectionError, OSError):
             pass
+    return total
 
 
 async def handle_client(
@@ -84,16 +101,23 @@ async def handle_client(
     expected_user: bytes,
     expected_pass: bytes,
 ) -> None:
+    peer = client_writer.get_extra_info("peername")
+    client_addr = f"{peer[0]}:{peer[1]}" if peer else "unknown"
+    log(f"🔌 [接入] 收到来自 {client_addr} 的 TCP 连接")
+
     remote_writer = None
+    target_desc = ""
     try:
         # 1. Greeting
         header = await asyncio.wait_for(client_reader.readexactly(2), timeout=10)
         ver, nmethods = header[0], header[1]
         if ver != SOCKS_VERSION or nmethods == 0:
+            log(f"⚠️  [协议错误] {client_addr} 不是 SOCKS5 协议 (首字节=0x{ver:02x})，请检查客户端类型是否选为 SOCKS5")
             return
         methods = await asyncio.wait_for(client_reader.readexactly(nmethods), timeout=10)
 
         if AUTH_METHOD_USERPASS not in methods:
+            log(f"⚠️  [认证失败] {client_addr} 未启用账号密码认证 (客户端支持方法={[hex(m) for m in methods]})")
             client_writer.write(bytes([SOCKS_VERSION, AUTH_METHOD_NO_ACCEPTABLE]))
             await client_writer.drain()
             return
@@ -105,6 +129,7 @@ async def handle_client(
         auth_hdr = await asyncio.wait_for(client_reader.readexactly(2), timeout=10)
         auth_ver, ulen = auth_hdr[0], auth_hdr[1]
         if auth_ver != AUTH_VERSION:
+            log(f"⚠️  [认证失败] {client_addr} 认证版本不支持 (0x{auth_ver:02x})")
             client_writer.write(bytes([AUTH_VERSION, 0x01]))
             await client_writer.drain()
             return
@@ -116,6 +141,7 @@ async def handle_client(
             hmac.compare_digest(uname, expected_user)
             and hmac.compare_digest(passwd, expected_pass)
         ):
+            log(f"❌ [认证失败] {client_addr} 账号或密码错误 (收到账号: {uname.decode('utf-8', errors='replace')})")
             client_writer.write(bytes([AUTH_VERSION, 0x01]))
             await client_writer.drain()
             return
@@ -129,6 +155,7 @@ async def handle_client(
         if ver != SOCKS_VERSION:
             return
         if cmd != CMD_CONNECT:
+            log(f"⚠️  [命令不支持] {client_addr} 请求了非 CONNECT 命令 (cmd=0x{cmd:02x})")
             client_writer.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
             await client_writer.drain()
             return
@@ -150,26 +177,35 @@ async def handle_client(
 
         raw_port = await asyncio.wait_for(client_reader.readexactly(2), timeout=10)
         dst_port = struct.unpack("!H", raw_port)[0]
+        target_desc = f"{dst_host}:{dst_port}"
 
         # 4. Connect to target
         try:
             remote_reader, remote_writer = await asyncio.wait_for(
                 asyncio.open_connection(dst_host, dst_port), timeout=15
             )
-        except Exception:
+        except Exception as exc:
+            log(f"❌ [上游失败] {client_addr} -> {target_desc} 连接失败: {exc}")
             client_writer.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
             await client_writer.drain()
             return
 
+        log(f"➡️  [转发中] {client_addr} -> {target_desc}")
         client_writer.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
         await client_writer.drain()
 
         # 5. Relay data bidirectionally
         t1 = asyncio.create_task(pipe(client_reader, remote_writer))
         t2 = asyncio.create_task(pipe(remote_reader, client_writer))
-        await asyncio.gather(t1, t2, return_exceptions=True)
-    except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, OSError):
-        pass
+        results = await asyncio.gather(t1, t2, return_exceptions=True)
+        up_bytes = results[0] if isinstance(results[0], int) else 0
+        down_bytes = results[1] if isinstance(results[1], int) else 0
+        log(f"✅ [完成] {client_addr} -> {target_desc} (上传 {fmt_bytes(up_bytes)} / 下载 {fmt_bytes(down_bytes)})")
+    except asyncio.TimeoutError:
+        log(f"⏱️  [超时] {client_addr} 握手超时")
+    except (asyncio.IncompleteReadError, ConnectionError, OSError):
+        if not target_desc:
+            log(f"🔌 [断开] {client_addr} 在握手阶段断开了连接")
     finally:
         for w in (remote_writer, client_writer):
             if w is not None:
@@ -193,7 +229,7 @@ async def main() -> None:
         host="0.0.0.0",
         port=port,
     )
-    print(f"SOCKS5 proxy listening on 0.0.0.0:{port}", flush=True)
+    log(f"🚀 SOCKS5 服务正在监听 0.0.0.0:{port}，等待客户端接入...")
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -218,7 +254,7 @@ chmod +x "$DIR/proxy.py"
 
 echo ">>> 3. 正在桌面生成「开启」与「关闭」双击脚本..."
 
-# 生成开启脚本（每次运行自动生成随机端口、用户名和密码）
+# 生成开启脚本（前台保留运行，实时显示接入与流量日志）
 cat << EOF > "$HOME/Desktop/开启代理.command"
 #!/bin/bash
 pkill -f "$DIR/proxy.py" 2>/dev/null
@@ -229,26 +265,49 @@ PORT=\$(jot -r 1 10000 60000)
 PROXY_USER="u\$(openssl rand -hex 3)"
 PROXY_PASS=\$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 12)
 
-PROXY_PORT="\${PORT}" PROXY_USER="\${PROXY_USER}" PROXY_PASS="\${PROXY_PASS}" \\
-    nohup "$PYTHON_BIN" "$DIR/proxy.py" > "$DIR/proxy.log" 2>&1 &
-PROXY_PID=\$!
-nohup caffeinate -is -w "\$PROXY_PID" > /dev/null 2>&1 &
-sleep 1
-
-if kill -0 "\$PROXY_PID" 2>/dev/null; then
-    LOCAL_IP=\$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo "127.0.0.1")
-    echo "✅ 代理服务已开启（本次随机连接信息）："
-    echo "==================================="
-    echo "协议: SOCKS5"
-    echo "地址: \${LOCAL_IP}"
-    echo "端口: \${PORT}"
-    echo "账号: \${PROXY_USER}"
-    echo "密码: \${PROXY_PASS}"
-    echo "==================================="
-    echo "用完请双击桌面的「关闭代理.command」。"
-else
-    echo "❌ 启动失败，请查看日志: $DIR/proxy.log"
+# 收集本机所有可用的局域网 IPv4 地址
+LAN_IPS=""
+for iface in en0 en1 en2 en3 en4 en5 en6 en7 en8 en9; do
+    ip=\$(ipconfig getifaddr "\$iface" 2>/dev/null || true)
+    if [ -n "\$ip" ]; then
+        LAN_IPS="\${LAN_IPS}  - \${iface}: \${ip}\n"
+    fi
+done
+if [ -z "\$LAN_IPS" ]; then
+    LAN_IPS="  - 127.0.0.1 (未检测到局域网 IP)\n"
 fi
+
+# 检查 macOS 防火墙状态（只读，无需管理员权限）
+FW_STATE=\$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null || echo "未知")
+
+echo "========================================="
+echo "✅ 代理服务准备启动（本次随机连接信息）："
+echo "协议: SOCKS5"
+echo -e "本机局域网地址:\n\${LAN_IPS}端口: \${PORT}"
+echo "账号: \${PROXY_USER}"
+echo "密码: \${PROXY_PASS}"
+echo "-----------------------------------------"
+echo "系统防火墙状态: \${FW_STATE}"
+echo "========================================="
+echo "📌 保持此窗口打开即可实时查看接入与流量日志。"
+echo "   如果手机连不上且下方完全没有任何「接入」日志，"
+echo "   说明流量被防火墙、AP隔离或填错IP拦在外面了。"
+echo "🛑 按 Ctrl+C 或直接关闭窗口，或双击「关闭代理.command」即可停止。"
+echo ""
+
+caffeinate -is -w \$\$ > /dev/null 2>&1 &
+CAFF_PID=\$!
+
+cleanup() {
+    kill "\$CAFF_PID" 2>/dev/null
+    pkill -f "$DIR/proxy.py" 2>/dev/null
+    echo ""
+    echo "🛑 代理服务已关闭，防休眠已停止。"
+}
+trap cleanup EXIT INT TERM
+
+PROXY_PORT="\${PORT}" PROXY_USER="\${PROXY_USER}" PROXY_PASS="\${PROXY_PASS}" \\
+    "$PYTHON_BIN" "$DIR/proxy.py" 2>&1 | tee "$DIR/proxy.log"
 EOF
 
 # 生成关闭脚本
