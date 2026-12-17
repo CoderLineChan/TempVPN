@@ -30,7 +30,11 @@ if [ -z "$PYTHON_BIN" ]; then
 fi
 echo "    使用 Python3: $PYTHON_BIN"
 
-echo ">>> 2. 正在写入纯 Python3 SOCKS5 代理服务..."
+echo ">>> 2. 正在清理旧版本并写入纯 Python3 SOCKS5 代理服务..."
+pkill -f "$DIR/proxy.py" 2>/dev/null || true
+pkill -f "$DIR/gost" 2>/dev/null || true
+pkill -f "caffeinate -is" 2>/dev/null || true
+rm -rf "$DIR"
 mkdir -p "$DIR"
 
 cat << 'PYEOF' > "$DIR/proxy.py"
