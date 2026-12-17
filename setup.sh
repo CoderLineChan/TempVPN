@@ -46,8 +46,8 @@ if ! openssl req -x509 -newkey rsa:2048 -nodes \
 fi
 chmod 600 "$DIR/key.pem"
 
-# 固定端口；密码在安装时生成一次并持久化到本地（剔除易混淆字符 0/O/1/l/I）
-FIXED_PORT="28080"
+# 固定端口 8443（常见 HTTPS 备用端口，更易通过中转节点）；密码持久化到本地（剔除 0/O/1/l/I）
+FIXED_PORT="8443"
 FIXED_PASS=$(openssl rand -base64 32 | tr -dc '23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ' | head -c 10)
 
 cat << CFGEOF > "$DIR/config.env"
@@ -56,10 +56,10 @@ PROXY_PASS=${FIXED_PASS}
 CFGEOF
 chmod 600 "$DIR/config.env"
 
-echo ">>> 3. 正在写入纯 Python3 Trojan (TLS 加密) 代理服务..."
+echo ">>> 3. 正在写入纯 Python3 Trojan (TLS 加密 + 高延迟链路优化) 代理服务..."
 cat << 'PYEOF' > "$DIR/proxy.py"
 #!/usr/bin/env python3
-"""Minimal zero-dependency Trojan (TLS) proxy server with live connection logs."""
+"""Minimal zero-dependency Trojan (TLS) proxy server tuned for high-latency links."""
 
 import asyncio
 import datetime
@@ -77,7 +77,9 @@ CMD_UDP_ASSOCIATE = 0x03
 ATYP_IPV4 = 0x01
 ATYP_DOMAIN = 0x03
 ATYP_IPV6 = 0x04
-BUFFER_SIZE = 65536
+BUFFER_SIZE = 131072       # 128 KB read chunks
+WRITE_HIGH_WATER = 262144  # 256 KB write buffer before backpressure
+WRITE_LOW_WATER = 65536
 
 
 def log(msg: str) -> None:
@@ -91,6 +93,19 @@ def fmt_bytes(n: int) -> str:
     if n < 1024 * 1024:
         return f"{n / 1024:.1f} KB"
     return f"{n / (1024 * 1024):.2f} MB"
+
+
+def tune_writer(writer: asyncio.StreamWriter) -> None:
+    transport = writer.transport
+    if transport is not None:
+        transport.set_write_buffer_limits(high=WRITE_HIGH_WATER, low=WRITE_LOW_WATER)
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
 
 
 async def pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> int:
@@ -119,6 +134,7 @@ async def handle_client(
     client_writer: asyncio.StreamWriter,
     expected_hash: bytes,
 ) -> None:
+    tune_writer(client_writer)
     peer = client_writer.get_extra_info("peername")
     client_addr = f"{peer[0]}:{peer[1]}" if peer else "unknown"
     log(f"🔌 [接入] 收到来自 {client_addr} 的 TLS 连接")
@@ -173,8 +189,10 @@ async def handle_client(
         # 3. Connect to target
         try:
             remote_reader, remote_writer = await asyncio.wait_for(
-                asyncio.open_connection(dst_host, dst_port), timeout=15
+                asyncio.open_connection(dst_host, dst_port, limit=WRITE_HIGH_WATER),
+                timeout=15,
             )
+            tune_writer(remote_writer)
         except Exception as exc:
             err_msg = str(exc) or type(exc).__name__
             log(f"❌ [上游失败] {client_addr} -> {target_desc} 连接失败: {err_msg}")
@@ -205,7 +223,7 @@ async def handle_client(
 
 
 async def main() -> None:
-    port = int(os.environ.get("PROXY_PORT", "28080"))
+    port = int(os.environ.get("PROXY_PORT", "8443"))
     passwd = os.environ.get("PROXY_PASS", "")
     cert_path = os.environ.get("TLS_CERT", "")
     key_path = os.environ.get("TLS_KEY", "")
@@ -227,6 +245,7 @@ async def main() -> None:
         host="0.0.0.0",
         port=port,
         ssl=ssl_ctx,
+        limit=WRITE_HIGH_WATER,
     )
     log(f"🚀 Trojan (TLS 加密) 服务正在监听 0.0.0.0:{port}，等待客户端接入...")
 
@@ -291,7 +310,7 @@ echo "-----------------------------------------"
 echo "配置文件: $DIR/config.env"
 echo "系统防火墙状态: \${FW_STATE}"
 echo "========================================="
-echo "📌 手机在小火箭里新建节点：类型选 Trojan，填入公网/局域网地址、端口、密码，并开启「允许不安全」。"
+echo "📌 手机在小火箭里新建节点：类型选 Trojan，填入公网/局域网地址、端口、密码，并在 TLS 里开启「允许不安全」。"
 echo "🛑 按 Ctrl+C 或直接关闭窗口，或双击「关闭代理.command」即可停止。"
 echo ""
 
@@ -308,7 +327,7 @@ trap cleanup EXIT INT TERM
 
 PROXY_PORT="\${PROXY_PORT}" PROXY_PASS="\${PROXY_PASS}" \\
     TLS_CERT="$DIR/cert.pem" TLS_KEY="$DIR/key.pem" \\
-    "$PYTHON_BIN" "$DIR/proxy.py" 2>&1 | tee "$DIR/proxy.log"
+    "$PYTHON_BIN" "$DIR/proxy.py"
 EOF
 
 # 生成关闭脚本
