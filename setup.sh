@@ -37,6 +37,18 @@ pkill -f "caffeinate -is" 2>/dev/null || true
 rm -rf "$DIR"
 mkdir -p "$DIR"
 
+# 固定端口与用户名；密码在安装时生成一次并持久化到本地（剔除易混淆字符 0/O/1/l/I）
+FIXED_PORT="28080"
+FIXED_USER="macproxy"
+FIXED_PASS=$(openssl rand -base64 32 | tr -dc '23456789abcdefghjkmnpqrstuvwxyzABCDEFGHJKMNPQRSTUVWXYZ' | head -c 10)
+
+cat << CFGEOF > "$DIR/config.env"
+PROXY_PORT=${FIXED_PORT}
+PROXY_USER=${FIXED_USER}
+PROXY_PASS=${FIXED_PASS}
+CFGEOF
+chmod 600 "$DIR/config.env"
+
 cat << 'PYEOF' > "$DIR/proxy.py"
 #!/usr/bin/env python3
 """Minimal zero-dependency SOCKS5 proxy server (RFC 1928 + RFC 1929) with live connection logs."""
@@ -141,7 +153,10 @@ async def handle_client(
             hmac.compare_digest(uname, expected_user)
             and hmac.compare_digest(passwd, expected_pass)
         ):
-            log(f"❌ [认证失败] {client_addr} 账号或密码错误 (收到账号: {uname.decode('utf-8', errors='replace')})")
+            log(
+                f"❌ [认证失败] {client_addr} 账号或密码错误 "
+                f"(收到账号: {uname.decode('utf-8', errors='replace')}, 密码长度: {len(passwd)}/{len(expected_pass)})"
+            )
             client_writer.write(bytes([AUTH_VERSION, 0x01]))
             await client_writer.drain()
             return
@@ -217,7 +232,7 @@ async def handle_client(
 
 
 async def main() -> None:
-    port = int(os.environ.get("PROXY_PORT", "1080"))
+    port = int(os.environ.get("PROXY_PORT", "28080"))
     user = os.environ.get("PROXY_USER", "").encode("utf-8")
     passwd = os.environ.get("PROXY_PASS", "").encode("utf-8")
     if not user or not passwd:
@@ -254,16 +269,18 @@ chmod +x "$DIR/proxy.py"
 
 echo ">>> 3. 正在桌面生成「开启」与「关闭」双击脚本..."
 
-# 生成开启脚本（前台保留运行，实时显示接入与流量日志）
+# 生成开启脚本（读取固定配置，前台常驻显示接入与流量日志）
 cat << EOF > "$HOME/Desktop/开启代理.command"
 #!/bin/bash
 pkill -f "$DIR/proxy.py" 2>/dev/null
 pkill -f "caffeinate -is" 2>/dev/null
 
-# 每次启动生成随机端口(10000-60000)、随机用户名、12位随机密码
-PORT=\$(jot -r 1 10000 60000)
-PROXY_USER="u\$(openssl rand -hex 3)"
-PROXY_PASS=\$(openssl rand -base64 16 | tr -dc 'a-zA-Z0-9' | head -c 12)
+# 读取本地固定配置（如需自定义，直接修改 $DIR/config.env）
+if [ ! -f "$DIR/config.env" ]; then
+    echo "❌ 未找到配置文件 $DIR/config.env，请重新运行安装脚本。"
+    exit 1
+fi
+source "$DIR/config.env"
 
 # 收集本机所有可用的局域网 IPv4 地址
 LAN_IPS=""
@@ -281,17 +298,16 @@ fi
 FW_STATE=\$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null || echo "未知")
 
 echo "========================================="
-echo "✅ 代理服务准备启动（本次随机连接信息）："
+echo "✅ 代理服务准备启动（固定连接信息）："
 echo "协议: SOCKS5"
-echo -e "本机局域网地址:\n\${LAN_IPS}端口: \${PORT}"
+echo -e "本机地址:\n\${LAN_IPS}端口: \${PROXY_PORT}"
 echo "账号: \${PROXY_USER}"
 echo "密码: \${PROXY_PASS}"
 echo "-----------------------------------------"
+echo "配置文件: $DIR/config.env"
 echo "系统防火墙状态: \${FW_STATE}"
 echo "========================================="
 echo "📌 保持此窗口打开即可实时查看接入与流量日志。"
-echo "   如果手机连不上且下方完全没有任何「接入」日志，"
-echo "   说明流量被防火墙、AP隔离或填错IP拦在外面了。"
 echo "🛑 按 Ctrl+C 或直接关闭窗口，或双击「关闭代理.command」即可停止。"
 echo ""
 
@@ -306,7 +322,7 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-PROXY_PORT="\${PORT}" PROXY_USER="\${PROXY_USER}" PROXY_PASS="\${PROXY_PASS}" \\
+PROXY_PORT="\${PROXY_PORT}" PROXY_USER="\${PROXY_USER}" PROXY_PASS="\${PROXY_PASS}" \\
     "$PYTHON_BIN" "$DIR/proxy.py" 2>&1 | tee "$DIR/proxy.log"
 EOF
 
@@ -321,4 +337,6 @@ EOF
 
 chmod +x "$HOME/Desktop/开启代理.command" "$HOME/Desktop/关闭代理.command"
 
-echo "🎉 安装完成！请直接双击桌面上的「开启代理.command」启动服务。"
+echo "🎉 安装完成！"
+echo "   固定端口: $FIXED_PORT | 固定账号: $FIXED_USER | 本机密码: $FIXED_PASS"
+echo "   请直接双击桌面上的「开启代理.command」启动服务。"
